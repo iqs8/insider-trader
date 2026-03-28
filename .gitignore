@@ -1,5 +1,6 @@
 venv/
 .env
+ingestion_output.txt
 __pycache__/
 *.pyc
 *.pyo

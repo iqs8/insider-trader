@@ -116,7 +116,7 @@ Get the environment ready before writing any code. See `docs/tasks/phase-0.md`.
 
 ### Phase 2 — Database Setup
 
-PostgreSQL on homelab. Two core tables: `signals` (one row per detected politician trade) and `positions` (one row per trade you open). `politician_stats` is computed on demand from those two tables — not stored. Deduplication via unique constraint on `(politician_name, ticker, transaction_date)` with `ON CONFLICT DO NOTHING`. Never delete rows.
+PostgreSQL on homelab. Two core tables: `signals` (one row per detected politician trade) and `positions` (one row per trade you open). `politician_stats` is computed on demand from those two tables — not stored. Deduplication via unique constraint on `(politician_name, ticker, transaction_date)` with `ON CONFLICT DO NOTHING`. Never delete rows. Phase 2 also includes updating `ingestion.py` to write scored buy signals into the `signals` table after scoring. Only signals with `transaction_date` within the last 50 days are inserted — older trades have no actionable signal value.
 
 ### Phase 3 — IBKR Setup + Test Orders
 
