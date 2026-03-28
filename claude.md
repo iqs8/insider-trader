@@ -32,7 +32,8 @@ quiverquant, yfinance, ib_insync, psycopg2-binary, apscheduler, python-dotenv, r
 congressional-trade-tracker/
 ├── CLAUDE.md
 ├── docs/
-│   ├── congressional_trade_tracker.docx   # Full spec
+│   ├── congressional_trade_tracker.docx   # Full spec (current: v6)
+│   ├── prev-versions/                     # Old spec versions — gitignored, for reference only
 │   └── tasks/                             # Per-phase task references
 ├── src/
 │   ├── ingestion.py    # Phase 1 — Quiver polling, price fetch, scoring
