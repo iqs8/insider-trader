@@ -1,0 +1,8 @@
+quiverquant
+yfinance
+ib_insync
+psycopg2-binary
+apscheduler
+python-dotenv
+requests
+twilio
