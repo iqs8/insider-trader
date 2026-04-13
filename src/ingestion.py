@@ -3,7 +3,7 @@
 import os
 import sys
 import logging
-from datetime import timedelta
+from datetime import date, timedelta
 
 import requests
 import yfinance as yf
@@ -28,6 +28,7 @@ log = logging.getLogger(__name__)
 QUIVER_LIVE_URL = "https://api.quiverquant.com/beta/live/congresstrading"
 PRICE_MOVE_THRESHOLD = 0.07   # 7%
 AMOUNT_THRESHOLD = 50_000
+STALENESS_THRESHOLD_DAYS = 50  # trades >= 50 days old are too stale to act on
 
 KNOWN_ETFS: frozenset = frozenset({
     # Broad market
@@ -137,7 +138,7 @@ def fetch_prices(ticker: str, transaction_date) -> dict | None:
         ticker_obj = yf.Ticker(_yf_ticker(ticker))
 
         # Historical close on transaction_date (look up to 7 days forward to clear weekends/holidays)
-        hist = ticker_obj.history(start=tx_date, end=tx_date + timedelta(days=7))
+        hist = ticker_obj.history(start=tx_date, end=tx_date + timedelta(days=5))
         if hist.empty:
             log.warning("yfinance: no historical data for %s on %s — skipping price check.", ticker, tx_date)
             return None
@@ -218,23 +219,23 @@ def score_trade(trade: dict, price_data: dict | None) -> tuple[str, int, str]:
     amount_lower = parse_amount(str(trade.get("amount_range", "")))
     if amount_lower > AMOUNT_THRESHOLD:
         score += 1
-        reasons.append("amount_ok")
+        reasons.append("amount_over_50k")
 
     if price_data is not None:
         if price_data["pct_change"] > PRICE_MOVE_THRESHOLD:
-            score -= 1
-            reasons.append("overbought")
+            score = max(score - 1, 0)
+            reasons.append("price_up_over_7pct")
         else:
             score += 1
-            reasons.append("not_overbought")
+            reasons.append("price_up_under_7pct")
 
-    reason_str = "+".join(reasons) if reasons else "no_signals"
+    reason_str = ", ".join(reasons) if reasons else "no_signals"
 
     if score <= 0:
-        return ("no_buy", score, reason_str)
+        return ("no_buy", 0, reason_str)
     elif score == 1:
         return ("buy", 1, reason_str)
-    else:
+    else: # score == 2 (max currently; expand here if new signals are added)
         return ("buy", score, reason_str)
 
 
@@ -283,8 +284,14 @@ def _format_signal(
             f"   Current: ${price_data['current_price']:.2f}"
             f"   Change: {sign}{price_data['pct_change']:.1%}"
         )
+    elif verdict == "skip":
+        lines.append("  [N/A — sell transaction]")
+    elif verdict == "discard":
+        lines.append("  [N/A — ETF/index]")
+    elif verdict == "too_old":
+        lines.append("  [N/A — trade too old]")
     else:
-        lines.append("  [PRICE UNCHECKED - yfinance failed or no data]")
+        lines.append("  [yfinance failed or no data]")
 
     # Score section
     lines.append(_SECTION + "Score " + "-" * 40)
@@ -326,12 +333,28 @@ def run_ingestion() -> list[dict]:
     # ── STEP 2 + 3: PRICE DATA + SCORING ─────────────────────────────────────
     results = []
     output_lines = []
-    counts = {"discard": 0, "skip": 0, "no_buy": 0, "buy_100": 0, "buy_200": 0, "price_unchecked": 0}
+    counts = {"too_old": 0, "discard": 0, "skip": 0, "no_buy": 0, "buy_100": 0, "buy_200": 0, "price_unchecked": 0}
 
     for trade in trades:
         ticker = trade.get("ticker", "")
 
-        # Pre-check: discard ETFs and skip sells before fetching prices
+        # Guard 1: too-old filter — skip scoring and price fetch for stale trades
+        tx_date = trade.get("transaction_date")
+        try:
+            tx_as_date = tx_date.date() if hasattr(tx_date, "date") else tx_date
+            trade_age_days = (date.today() - tx_as_date).days
+        except Exception:
+            trade_age_days = 0
+        if trade_age_days >= STALENESS_THRESHOLD_DAYS:
+            filing_lag = _calc_filing_lag(trade)
+            block = _format_signal(trade, None, "too_old", -1, "too_old", filing_lag, 0)
+            output_lines.append(block)
+            counts["too_old"] += 1
+            results.append({**trade, "verdict": "too_old", "score": -1, "reason": "too_old",
+                             "price_data": None, "filing_lag": filing_lag, "position_size": 0})
+            continue
+
+        # Guard 2: discard ETFs and skip sells before fetching prices
         pre_verdict, _, pre_reason = score_trade(trade, None)
         if pre_verdict in ("discard", "skip"):
             filing_lag = _calc_filing_lag(trade)
@@ -345,11 +368,20 @@ def run_ingestion() -> list[dict]:
 
         # Fetch prices for surviving trades
         price_data = fetch_prices(ticker, trade.get("transaction_date"))
-        price_unchecked = price_data is None
-        if price_unchecked:
-            counts["price_unchecked"] += 1
 
-        # Final score with price data
+        # Guard 3: no price data — safety block, do not score without price verification
+        if price_data is None:
+            counts["price_unchecked"] += 1
+            filing_lag = _calc_filing_lag(trade)
+            block = _format_signal(trade, None, "no_buy", -1, "price_unavailable", filing_lag, 0)
+            # print(block)
+            output_lines.append(block)
+            results.append({**trade, "verdict": "no_buy", "score": -1, "reason": "price_unavailable",
+                             "price_data": None, "price_unchecked": True,
+                             "filing_lag": filing_lag, "position_size": 0})
+            continue
+
+        # Final score with confirmed price data
         verdict, score, reason = score_trade(trade, price_data)
         filing_lag = _calc_filing_lag(trade)
         position_size = _position_size(verdict, score)
@@ -369,7 +401,7 @@ def run_ingestion() -> list[dict]:
             "score": score,
             "reason": reason,
             "price_data": price_data,
-            "price_unchecked": price_unchecked,
+            "price_unchecked": False,
             "filing_lag": filing_lag,
             "position_size": position_size,
         })
@@ -381,13 +413,14 @@ def run_ingestion() -> list[dict]:
         "=" * 62,
         "INGESTION SUMMARY",
         f"  Total trades fetched  : {len(trades)}",
+        f"  Too old (>= 50 days)  : {counts['too_old']}",
         f"  Discarded (ETF/index) : {counts['discard']}",
         f"  Skipped (Sell)        : {counts['skip']}",
+        f"  Price unavailable     : {counts['price_unchecked']}",
         f"  No buy (score <= 0)   : {counts['no_buy']}",
         f"  Buy signals           : {total_buy}",
         f"    -> $100 (score=1)   : {counts['buy_100']}",
         f"    -> $200 (score>=2)  : {counts['buy_200']}",
-        f"  Price-unchecked       : {counts['price_unchecked']}",
         "=" * 62,
     ]
     # for line in summary_lines:
